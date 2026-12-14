@@ -5,7 +5,7 @@
 */
 
 (() => {
-  const CACHE_VERSION = "chgk-tools-v3";
+  const CACHE_VERSION = "chgk-tools-v8";
 
   const PRECACHE_URLS = [
     "./",
@@ -83,7 +83,33 @@
       return;
     }
 
-    // Assets: cache-first.
+    // Assets: stale-while-revalidate for scripts/styles (so timer fixes roll out),
+    // cache-first for other static assets.
+    const isScriptOrStyle =
+      url.pathname.endsWith(".js") || url.pathname.endsWith(".css");
+    if (isScriptOrStyle) {
+      event.respondWith(
+        (async () => {
+          const cache = await caches.open(CACHE_VERSION);
+          const cached = await cache.match(request);
+          const networkPromise = fetch(request)
+            .then((response) => {
+              if (response && response.ok) cache.put(request, response.clone());
+              return response;
+            })
+            .catch(() => null);
+          if (cached) {
+            event.waitUntil(networkPromise);
+            return cached;
+          }
+          const network = await networkPromise;
+          return network || new Response("", { status: 504 });
+        })()
+      );
+      return;
+    }
+
+    // Other assets: cache-first.
     event.respondWith(
       (async () => {
         const cached = await caches.match(request);

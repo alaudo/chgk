@@ -2464,6 +2464,8 @@ function handleAddUnassignedPlayers() {
 
 // Question Timer functionality
 let timerInterval = null;
+let startDelayTimeout = null;
+let pendingStartKind = null; // 'main' | 'additional' | null
 let timerSeconds = 60.0;
 let isTimerRunning = false;
 let isSecondPhase = false;
@@ -2475,6 +2477,7 @@ let timerSettings = {
   lastQuestionsShown: 2,
   mainTime: 60,
   additionalTime: 10,
+  beepVolume: 100,
 };
 let hasTimerStarted = false;
 let isTimerSettingsCollapsed = null;
@@ -2548,6 +2551,15 @@ function ensureTimerKeyListener() {
   };
 
   document.addEventListener("keydown", window.timerKeyListener, true);
+
+  // Unlock audio on first user gesture (some browsers require it).
+  const unlock = () => {
+    getBeepAudioContext();
+    document.removeEventListener("pointerdown", unlock, true);
+    document.removeEventListener("keydown", unlock, true);
+  };
+  document.addEventListener("pointerdown", unlock, true);
+  document.addEventListener("keydown", unlock, true);
 }
 
 function setTimerSettingsCollapsed(collapsed) {
@@ -2644,6 +2656,15 @@ function openQuestionTimer() {
             timerSettings.additionalTime
           }" onchange="updateTimerSetting('additionalTime', this.value)">
         </div>
+        <div class="timer-setting">
+          <label>Громкость:</label>
+          <div class="timer-volume-control">
+            <input type="range" id="beepVolumeSetting" min="0" max="100" value="${
+              timerSettings.beepVolume
+            }" oninput="updateTimerSetting('beepVolume', this.value)">
+            <span class="timer-volume-value" id="beepVolumeValue">${timerSettings.beepVolume}%</span>
+          </div>
+        </div>
       </div>
       <div class="timer-teams-table" id="timerTeamsTable"></div>
     </div>
@@ -2724,8 +2745,24 @@ function renderTimerTeamsTable() {
   tableContainer.innerHTML = html;
 }
 
+let volumeTestTimer = null;
+
 function updateTimerSetting(setting, value) {
   const numValue = parseInt(value);
+
+  if (setting === "beepVolume") {
+    const volume = Number.isFinite(numValue) ? Math.max(0, Math.min(100, numValue)) : 100;
+    timerSettings.beepVolume = volume;
+    const volumeValue = document.getElementById("beepVolumeValue");
+    if (volumeValue) volumeValue.textContent = `${timerSettings.beepVolume}%`;
+    clearTimeout(volumeTestTimer);
+    volumeTestTimer = setTimeout(() => {
+      getBeepAudioContext();
+      playBeep(880, 0.12);
+    }, 60);
+    return;
+  }
+
   timerSettings[setting] = numValue;
 
   // Re-render teams table if lastQuestionsShown changed
@@ -2757,22 +2794,43 @@ function closeQuestionTimer() {
   if (modal) modal.remove();
 }
 
-function startTimer() {
-  if (isTimerRunning) return;
+function stopTimer() {
+  if (startDelayTimeout) {
+    clearTimeout(startDelayTimeout);
+    startDelayTimeout = null;
+  }
+  pendingStartKind = null;
+  if (timerInterval) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+  }
+  isTimerRunning = false;
+  timerTargetMs = null;
+}
 
-  isTimerRunning = true;
-  hasTimerStarted = true;
-  playBeep(440, 0.1); // Start beep
+function scheduleCountdownStart(kind, delayMs) {
+  pendingStartKind = kind;
+  clearTimeout(startDelayTimeout);
+  startDelayTimeout = setTimeout(() => {
+    startDelayTimeout = null;
+    pendingStartKind = null;
+    if (!isTimerRunning) return;
 
-  // Start (or resume) by setting an absolute target time based on monotonic clock.
-  // This keeps the countdown accurate even if the event loop is busy.
-  timerTargetMs = getMonotonicNowMs() + Math.max(0, timerSeconds) * 1000;
+    if (kind === "additional") {
+      setTimerPhase(true);
+      timerSeconds = timerSettings.additionalTime;
+      updateTimerDisplay();
+      lastOvertimeBeepSecond = Math.ceil(timerSeconds);
+    }
 
-  document.getElementById("startTimerBtn").style.display = "none";
-  document.getElementById("pauseTimerBtn").style.display = "inline-block";
-  document.getElementById("restartTimerBtn").style.display = "none";
+    timerTargetMs = getMonotonicNowMs() + Math.max(0, timerSeconds) * 1000;
+  }, delayMs);
+}
 
-  ensureTimerKeyListener();
+function ensureInterval() {
+  if (timerInterval) return;
+
+  const mainBeepSeconds = new Set([11, 6, 5, 4, 3, 2, 1]);
 
   timerInterval = setInterval(() => {
     if (!isTimerRunning || timerTargetMs === null) return;
@@ -2784,9 +2842,13 @@ function startTimer() {
     // Phase transitions
     if (timerSeconds <= 0) {
       if (!isSecondPhase) {
-        setTimerPhase(true);
-        timerSeconds = timerSettings.additionalTime;
-        timerTargetMs = getMonotonicNowMs() + Math.max(0, timerSeconds) * 1000;
+        // End of main time: show 0, long horn, 0.5s pause, then start additional.
+        timerSeconds = 0;
+        updateTimerDisplay();
+        timerTargetMs = null;
+        playBeep(440, 1.5);
+        scheduleCountdownStart("additional", 2000);
+        return;
       } else {
         stopTimer();
         nextQuestion();
@@ -2801,12 +2863,11 @@ function startTimer() {
 
     if (!isSecondPhase) {
       if (
-        remainingWholeSeconds <= 10 &&
-        remainingWholeSeconds > 0 &&
+        mainBeepSeconds.has(remainingWholeSeconds) &&
+        remainingWholeSeconds < timerSettings.mainTime &&
         remainingWholeSeconds !== lastMainBeepSecond
       ) {
-        // Slightly longer beep at 10 seconds mark, then short beeps each second.
-        playBeep(440, remainingWholeSeconds === 10 ? 0.1 : 0.05);
+        playBeep(440, 0.15);
         lastMainBeepSecond = remainingWholeSeconds;
       }
     } else {
@@ -2821,8 +2882,46 @@ function startTimer() {
   }, 50); // Lower frequency; actual countdown uses real time.
 }
 
+function startTimer() {
+  if (isTimerRunning) return;
+
+  isTimerRunning = true;
+  getBeepAudioContext();
+
+  document.getElementById("startTimerBtn").style.display = "none";
+  document.getElementById("pauseTimerBtn").style.display = "inline-block";
+  document.getElementById("restartTimerBtn").style.display = "none";
+
+  ensureTimerKeyListener();
+
+  // Paused during the transition horn before additional time.
+  if (pendingStartKind === "additional") {
+    playBeep(440, 1.5);
+    ensureInterval();
+    scheduleCountdownStart("additional", 2000);
+    return;
+  }
+
+  // Fresh start: long horn, then 0.5s silence, then countdown begins.
+  if (!hasTimerStarted) {
+    hasTimerStarted = true;
+    playBeep(440, 1.5);
+    ensureInterval();
+    scheduleCountdownStart("main", 2000);
+    return;
+  }
+
+  // Resume after pause: short beep and continue immediately.
+  playBeep(440, 0.15);
+  timerTargetMs = getMonotonicNowMs() + Math.max(0, timerSeconds) * 1000;
+  ensureInterval();
+}
+
 function pauseTimer() {
   if (!isTimerRunning) return;
+
+  const wasPendingMain = pendingStartKind === "main";
+  const wasPendingAdditional = pendingStartKind === "additional";
 
   // Capture accurate remaining time at the moment of pause.
   if (timerTargetMs !== null) {
@@ -2830,11 +2929,30 @@ function pauseTimer() {
     timerSeconds = Math.max(0, (timerTargetMs - now) / 1000);
   }
   stopTimer();
+
+  if (wasPendingMain) {
+    // Countdown never actually started; treat as not started.
+    hasTimerStarted = false;
+    timerSeconds = timerSettings.mainTime;
+    setTimerPhase(false);
+    updateTimerDisplay();
+  } else if (wasPendingAdditional) {
+    // Main phase ended but additional hadn't started yet.
+    // Prepare to start additional phase on continue.
+    hasTimerStarted = true;
+    timerSeconds = timerSettings.additionalTime;
+    setTimerPhase(true);
+    updateTimerDisplay();
+    pendingStartKind = "additional"; // restored after stopTimer() cleared it
+  }
+
   const startBtn = document.getElementById("startTimerBtn");
-  startBtn.innerHTML = "▶ Продолжить";
+  startBtn.innerHTML = hasTimerStarted ? "▶ Продолжить" : "▶ Начать";
   startBtn.style.display = "inline-block";
   document.getElementById("pauseTimerBtn").style.display = "none";
-  document.getElementById("restartTimerBtn").style.display = "inline-block";
+  document.getElementById("restartTimerBtn").style.display = hasTimerStarted
+    ? "inline-block"
+    : "none";
 }
 
 function restartTimer() {
@@ -2849,15 +2967,6 @@ function restartTimer() {
   startBtn.style.display = "inline-block";
   document.getElementById("pauseTimerBtn").style.display = "none";
   document.getElementById("restartTimerBtn").style.display = "none";
-}
-
-function stopTimer() {
-  if (timerInterval) {
-    clearInterval(timerInterval);
-    timerInterval = null;
-  }
-  isTimerRunning = false;
-  timerTargetMs = null;
 }
 
 function nextQuestion() {
@@ -2910,25 +3019,54 @@ function toggleTimerQuestion(teamId, questionIndex) {
   render();
 }
 
+let beepAudioCtx = null;
+
+function getBeepAudioContext() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!beepAudioCtx || beepAudioCtx.state === "closed") {
+    beepAudioCtx = new AudioCtx();
+  }
+  if (beepAudioCtx.state === "suspended") {
+    beepAudioCtx.resume().catch(() => {});
+  }
+  return beepAudioCtx;
+}
+
 function playBeep(frequency, duration) {
-  const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-  const oscillator = audioContext.createOscillator();
-  const gainNode = audioContext.createGain();
+  const volume = Math.max(0, Math.min(100, Number(timerSettings.beepVolume ?? 100))) / 100;
+  if (volume <= 0) return;
 
-  oscillator.connect(gainNode);
-  gainNode.connect(audioContext.destination);
+  const audioContext = getBeepAudioContext();
+  if (!audioContext) return;
 
-  oscillator.frequency.value = frequency;
-  oscillator.type = "sine";
+  const doPlay = () => {
+    const oscillator = audioContext.createOscillator();
+    const gainNode = audioContext.createGain();
 
-  gainNode.gain.setValueAtTime(0.3, audioContext.currentTime);
-  gainNode.gain.exponentialRampToValueAtTime(
-    0.01,
-    audioContext.currentTime + duration
-  );
+    oscillator.connect(gainNode);
+    gainNode.connect(audioContext.destination);
 
-  oscillator.start(audioContext.currentTime);
-  oscillator.stop(audioContext.currentTime + duration);
+    oscillator.frequency.value = frequency;
+    oscillator.type = "sine";
+
+    const peak = Math.max(0.0001, volume);
+    const now = audioContext.currentTime;
+    gainNode.gain.setValueAtTime(0.0001, now);
+    gainNode.gain.exponentialRampToValueAtTime(peak, now + 0.01);
+    gainNode.gain.setValueAtTime(peak, now + Math.max(0.01, duration - 0.03));
+    gainNode.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    oscillator.start(now);
+    oscillator.stop(now + duration + 0.02);
+  };
+
+  if (audioContext.state === "suspended") {
+    audioContext.resume().then(doPlay).catch(() => {});
+    return;
+  }
+
+  doPlay();
 }
 
 function highlightQuestionColumn(questionIndex) {
