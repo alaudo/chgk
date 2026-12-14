@@ -2500,6 +2500,36 @@ body.image-viewer-open {
   background: rgba(255, 255, 255, 0.2);
 }
 
+.timer-volume-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.timer-volume-value {
+  min-width: 42px;
+  text-align: right;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+  color: white;
+}
+
+.timer-setting input[type="range"] {
+  width: 120px;
+  min-width: 120px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  accent-color: #7db3ff;
+  cursor: pointer;
+}
+
+.timer-setting input[type="range"]:focus {
+  border: none;
+  background: transparent;
+  box-shadow: none;
+}
+
 /* Mini Teams Table in Timer */
 .timer-teams-table {
   position: fixed;
